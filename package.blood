@@ -1,0 +1,8 @@
+/// `inet`: pure-Blood IPv4 and IPv6 CIDR parsing, RFC 5952 formatting, containment,
+/// overlap, and subnet math library. Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "inet"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

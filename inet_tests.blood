@@ -1,0 +1,323 @@
+namespace inet
+
+priv fn draw_v4(mut t: std.Tape) -> Inet {
+    let octets: [u8; 4] = [
+        t.draw<u8>(),
+        t.draw<u8>(),
+        t.draw<u8>(),
+        t.draw<u8>(),
+    ]
+    let mask = t.uint_span(0, 32).to_u8()
+    Inet.from_ipv4(octets, mask) ?? Inet { is_v6: false, addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], mask: 0 }
+}
+
+priv fn draw_v6(mut t: std.Tape) -> Inet {
+    let addr: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Bias 16-bit groups toward zero roughly half the time to heavily exercise RFC 5952 compression.
+    for g in 0..8 {
+        if !t.bool() {
+            addr[g * 2] = t.draw<u8>()
+            addr[g * 2 + 1] = t.draw<u8>()
+        }
+    }
+    let mask = t.uint_span(0, 128).to_u8()
+    Inet.from_ipv6(addr, mask) ?? Inet { is_v6: true, addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], mask: 0 }
+}
+
+priv fn has_uppercase_hex(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] >= 'A' && b[i] <= 'F' { return true }
+    }
+    false
+}
+
+priv fn count_double_colons(s: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while (try s.find_from("::", pos)).ok() is .Some(found) {
+        count += 1
+        pos = found + 1
+    }
+    count
+}
+
+priv fn bytes_in_subnet_bounds(ip: Inet, net: Inet, bcast: Inet, byte_len: u64) -> bool {
+    for i in 0..byte_len {
+        if net.addr[i] > ip.addr[i] || ip.addr[i] > bcast.addr[i] {
+            return false
+        }
+    }
+    for i in byte_len..16 {
+        if ip.addr[i] != 0 || net.addr[i] != 0 || bcast.addr[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+test "ipv4 parsing formatting network broadcast and netmask" {
+    let .Some(ip) = parse("192.168.1.5") else { assert false; return }
+    assert ip.is_ipv4()
+    assert !ip.is_ipv6()
+    assert ip.family() == 4
+    assert ip.masklen() == 32
+    assert ip.host() == "192.168.1.5"
+    assert ip.format_cidr() == "192.168.1.5/32"
+    assert ip.netmask() == "255.255.255.255"
+    assert ip.network().format_cidr() == "192.168.1.5/32"
+    assert ip.broadcast().format_cidr() == "192.168.1.5/32"
+
+    let .Some(cidr) = parse("192.168.1.5/24") else { assert false; return }
+    assert cidr.family() == 4
+    assert cidr.masklen() == 24
+    assert cidr.host() == "192.168.1.5"
+    assert cidr.format_cidr() == "192.168.1.5/24"
+    assert cidr.network().format_cidr() == "192.168.1.0/24"
+    assert cidr.broadcast().format_cidr() == "192.168.1.255/24"
+    assert cidr.netmask() == "255.255.255.0"
+
+    let .Some(c20) = parse("  10.20.33.44/20  ") else { assert false; return }
+    assert c20.network().host() == "10.20.32.0"
+    assert c20.broadcast().host() == "10.20.47.255"
+    assert c20.netmask() == "255.255.240.0"
+
+    let .Some(all4) = parse("0.0.0.0/0") else { assert false; return }
+    assert all4.netmask() == "0.0.0.0"
+    assert all4.network().host() == "0.0.0.0"
+    assert all4.broadcast().host() == "255.255.255.255"
+
+    // Invalid inputs
+    assert parse("").is_none()
+    assert parse("   ").is_none()
+    assert parse("256.1.1.1").is_none()
+    assert parse("01.2.3.4").is_none()
+    assert parse("1.2.3.4/08").is_none()
+    assert parse("1.2.3.4/33").is_none()
+    assert parse("1.2.3.4/").is_none()
+    assert parse("/24").is_none()
+    assert parse("1.2.3").is_none()
+    assert parse("1.2.3.4.5").is_none()
+    assert parse("1.2.3.4/24/8").is_none()
+    assert parse("1.2.3.-1").is_none()
+    assert parse("1.2.3.4/-1").is_none()
+}
+
+test "ipv6 parsing rfc5952 canonical formatting network broadcast and netmask" {
+    let .Some(v6) = parse("2001:0db8:0000:0000:0000:0000:0000:0001/64") else { assert false; return }
+    assert v6.is_ipv6()
+    assert !v6.is_ipv4()
+    assert v6.family() == 6
+    assert v6.masklen() == 64
+    assert v6.host() == "2001:db8::1"
+    assert v6.format_cidr() == "2001:db8::1/64"
+    assert v6.network().format_cidr() == "2001:db8::/64"
+    assert v6.broadcast().format_cidr() == "2001:db8::ffff:ffff:ffff:ffff/64"
+    assert v6.netmask() == "ffff:ffff:ffff:ffff::"
+
+    let .Some(lo) = parse("::1") else { assert false; return }
+    assert lo.family() == 6
+    assert lo.masklen() == 128
+    assert lo.host() == "::1"
+    assert lo.format_cidr() == "::1/128"
+
+    let .Some(fe80) = parse("FE80::1/128") else { assert false; return }
+    assert fe80.host() == "fe80::1"
+    assert fe80.format_cidr() == "fe80::1/128"
+
+    let .Some(unspec) = parse("::/0") else { assert false; return }
+    assert unspec.host() == "::"
+    assert unspec.netmask() == "::"
+    assert unspec.broadcast().host() == "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+
+    // Single zero group must NOT be compressed per RFC 5952
+    let .Some(single_z) = parse("2001:db8:0:1:1:1:1:1/128") else { assert false; return }
+    assert single_z.host() == "2001:db8:0:1:1:1:1:1"
+
+    // Equal-length zero runs: leftmost wins per RFC 5952 section 4.2.3
+    let .Some(tie) = parse("2001:0:0:1:0:0:1:1") else { assert false; return }
+    assert tie.host() == "2001::1:0:0:1:1"
+
+    // Longer rightmost zero run wins
+    let .Some(right_longer) = parse("2001:0:0:1:0:0:0:1") else { assert false; return }
+    assert right_longer.host() == "2001:0:0:1::1"
+
+    // Embedded IPv4 suffix
+    let .Some(mapped) = parse("::ffff:192.168.1.1/128") else { assert false; return }
+    assert mapped.host() == "::ffff:c0a8:101"
+
+    let .Some(nat64) = parse("64:ff9b::192.0.2.33/96") else { assert false; return }
+    assert nat64.network().format_cidr() == "64:ff9b::/96"
+
+    // Invalid IPv6
+    assert parse(":").is_none()
+    assert parse(":1::").is_none()
+    assert parse("::1:").is_none()
+    assert parse("2001::db8::1").is_none()
+    assert parse("2001:::1").is_none()
+    assert parse("1:2:3:4:5:6:7::8").is_none()
+    assert parse("1:2:3:4:5:6:7:8:9").is_none()
+    assert parse("2001:db8:192.168.1.1::").is_none()
+    assert parse("::1/129").is_none()
+    assert parse("::1/064").is_none()
+    assert parse("gggg::1").is_none()
+    assert parse("12345::1").is_none()
+}
+
+test "constructors and companion parse" {
+    let .Some(v4) = Inet.from_ipv4([10, 0, 0, 1], 8) else { assert false; return }
+    assert Inet.parse("10.0.0.1/8") == .Some(v4)
+    assert Inet.from_ipv4([10, 0, 0, 1], 33).is_none()
+
+    let v6_bytes: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let .Some(v6) = Inet.from_ipv6(v6_bytes, 48) else { assert false; return }
+    assert Inet.parse("2001:db8::1/48") == .Some(v6)
+    assert Inet.from_ipv6(v6_bytes, 129).is_none()
+}
+
+test "cidr containment strict containment overlap and private range detection" {
+    let .Some(net24) = parse("192.168.1.0/24") else { assert false; return }
+    let .Some(net24_host) = parse("192.168.1.5/24") else { assert false; return }
+    let .Some(sub25) = parse("192.168.1.128/25") else { assert false; return }
+    let .Some(host) = parse("192.168.1.200") else { assert false; return }
+    let .Some(other) = parse("192.168.2.1/32") else { assert false; return }
+    let .Some(v6_net) = parse("2001:db8::/32") else { assert false; return }
+    let .Some(v6_sub) = parse("2001:db8:abcd::1/64") else { assert false; return }
+
+    assert net24.contains(net24)
+    assert net24.contains(net24_host)
+    assert net24_host.contains(net24)
+    assert !net24.contains_strict(net24)
+    assert !net24.contains_strict(net24_host)
+    assert net24.contains(sub25)
+    assert net24.contains_strict(sub25)
+    assert net24.contains(host)
+    assert sub25.contains(host)
+    assert !sub25.contains(net24)
+    assert !net24.contains(other)
+    assert !net24.overlaps(other)
+    assert net24.overlaps(sub25)
+    assert sub25.overlaps(net24)
+
+    // Cross-family never matches
+    assert !net24.contains(v6_sub)
+    assert !net24.contains_strict(v6_sub)
+    assert !net24.overlaps(v6_net)
+    assert v6_net.contains_strict(v6_sub)
+    assert v6_net.overlaps(v6_sub)
+
+    // Private address detection and boundary checks
+    assert host.is_private()
+    assert (parse("10.1.2.3/16") ?? host).is_private()
+    assert !(parse("10.0.0.0/7") ?? host).is_private()
+    assert !(parse("172.15.255.255") ?? host).is_private()
+    assert (parse("172.16.5.1") ?? host).is_private()
+    assert (parse("172.31.255.254") ?? host).is_private()
+    assert !(parse("172.32.0.1") ?? host).is_private()
+    assert !(parse("8.8.8.8") ?? host).is_private()
+    assert (parse("127.0.0.1") ?? host).is_private()
+    assert (parse("169.254.10.20/24") ?? host).is_private()
+    assert (parse("::1") ?? host).is_private()
+    assert (parse("fc00::1/64") ?? host).is_private()
+    assert (parse("fd12:3456::1/64") ?? host).is_private()
+    assert !(parse("fbff::1/64") ?? host).is_private()
+    assert (parse("fe80::1/64") ?? host).is_private()
+    assert (parse("febf:ffff::1/64") ?? host).is_private()
+    assert !(parse("fec0::1/64") ?? host).is_private()
+    assert !v6_sub.is_private()
+}
+
+test "property ipv4 roundtrip and subnet invariants" {
+    verify.property(seed: 104, trials: 300) { mut t =>
+        let ip = draw_v4(mut t)
+        let cidr = ip.format_cidr()
+        let host_str = ip.host()
+
+        // Parse/format roundtrip
+        let .Some(rt) = parse(cidr) else { return false }
+        if rt != ip { return false }
+
+        let .Some(h) = parse(host_str) else { return false }
+        if h.mask != 32 || h.addr != ip.addr || h.host() != host_str { return false }
+
+        // Network, broadcast, netmask, and containment invariants
+        let net = ip.network()
+        let bcast = ip.broadcast()
+        if net.network() != net || net.mask != ip.mask { return false }
+        if bcast.network() != net || bcast.broadcast() != bcast || bcast.mask != ip.mask { return false }
+        if !ip.contains(ip) || !ip.contains(net) || !net.contains(ip) { return false }
+        if !ip.contains(bcast) || !bcast.contains(ip) { return false }
+        if !bytes_in_subnet_bounds(ip, net, bcast, 4) { return false }
+
+        let .Some(nm) = parse(ip.netmask()) else { return false }
+        nm.is_ipv4() && nm.mask == 32
+    }
+}
+
+test "property ipv6 rfc5952 roundtrip and subnet invariants" {
+    verify.property(seed: 206, trials: 300) { mut t =>
+        let ip = draw_v6(mut t)
+        let cidr = ip.format_cidr()
+        let host_str = ip.host()
+
+        // RFC 5952 canonical formatting invariants
+        if has_uppercase_hex(host_str) { return false }
+        if host_str.contains(":::") { return false }
+        if count_double_colons(host_str) > 1 { return false }
+
+        // Parse/format roundtrip
+        let .Some(rt) = parse(cidr) else { return false }
+        if rt != ip { return false }
+
+        let .Some(h) = parse(host_str) else { return false }
+        if h.mask != 128 || h.addr != ip.addr || h.host() != host_str { return false }
+
+        // Network, broadcast, netmask, and containment invariants
+        let net = ip.network()
+        let bcast = ip.broadcast()
+        if net.network() != net || net.mask != ip.mask { return false }
+        if bcast.network() != net || bcast.broadcast() != bcast || bcast.mask != ip.mask { return false }
+        if !ip.contains(ip) || !ip.contains(net) || !net.contains(ip) { return false }
+        if !ip.contains(bcast) || !bcast.contains(ip) { return false }
+        if !bytes_in_subnet_bounds(ip, net, bcast, 16) { return false }
+
+        let .Some(nm) = parse(ip.netmask()) else { return false }
+        nm.is_ipv6() && nm.mask == 128
+    }
+}
+
+test "property cidr containment and overlap algebra" {
+    verify.property(seed: 308, trials: 300) { mut t =>
+        let use_v6 = t.bool()
+        let a = if use_v6 { draw_v6(mut t) } else { draw_v4(mut t) }
+        let b = if use_v6 { draw_v6(mut t) } else { draw_v4(mut t) }
+
+        // Overlap is symmetric and matches laminar prefix containment
+        let ov_ab = a.overlaps(b)
+        if ov_ab != b.overlaps(a) { return false }
+        if ov_ab != (a.contains(b) || b.contains(a)) { return false }
+
+        // Strict containment matches containment with strictly shorter prefix
+        if a.contains_strict(b) != (a.contains(b) && a.mask < b.mask) { return false }
+        if b.contains_strict(a) != (b.contains(a) && b.mask < a.mask) { return false }
+
+        // Mutual containment implies identical canonical network
+        if a.contains(b) && b.contains(a) && a.network() != b.network() { return false }
+
+        // Containment covers both network and broadcast endpoints of the sub-prefix
+        if a.contains(b) {
+            if !a.contains(b.network()) || !a.contains(b.broadcast()) { return false }
+        }
+
+        // Prefix chain monotonicity on shared address bits
+        let max_mask: u64 = if use_v6 { 128 } else { 32 }
+        let m0 = t.uint_span(0, max_mask).to_u8()
+        let m1 = t.uint_span(m0.to_u64(), max_mask).to_u8()
+        let m2 = t.uint_span(m1.to_u64(), max_mask).to_u8()
+        let p0 = Inet { is_v6: a.is_v6, addr: a.addr, mask: m0 }
+        let p1 = Inet { is_v6: a.is_v6, addr: a.addr, mask: m1 }
+        let p2 = Inet { is_v6: a.is_v6, addr: a.addr, mask: m2 }
+        p0.contains(p1) && p1.contains(p2) && p0.contains(p2)
+            && (p0.contains_strict(p2) == (m0 < m2))
+    }
+}

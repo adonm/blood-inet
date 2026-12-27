@@ -92,7 +92,12 @@ test "ipv4 parsing formatting network broadcast and netmask" {
     assert parse("   ").is_none()
     assert parse("256.1.1.1").is_none()
     assert parse("01.2.3.4").is_none()
+    assert parse("001.002.003.004").is_none()
+    assert parse("1.2.3.04").is_none()
+    assert parse("1.2.3.4:80").is_none()
+    assert parse("1.2.3.4/00").is_none()
     assert parse("1.2.3.4/08").is_none()
+    assert parse("1.2.3.4/+8").is_none()
     assert parse("1.2.3.4/33").is_none()
     assert parse("1.2.3.4/").is_none()
     assert parse("/24").is_none()
@@ -142,12 +147,20 @@ test "ipv6 parsing rfc5952 canonical formatting network broadcast and netmask" {
     let .Some(right_longer) = parse("2001:0:0:1:0:0:0:1") else { assert false; return }
     assert right_longer.host() == "2001:0:0:1::1"
 
-    // Embedded IPv4 suffix
+    // Embedded IPv4 suffix (RFC 5952 §5 dotted-quad for IPv4-mapped ::ffff:0:0/96)
     let .Some(mapped) = parse("::ffff:192.168.1.1/128") else { assert false; return }
-    assert mapped.host() == "::ffff:c0a8:101"
+    assert mapped.host() == "::ffff:192.168.1.1"
+    assert parse("::ffff:c0a8:101/128") == .Some(mapped)
+    assert parse("::FFFF:192.168.1.1/128") == .Some(mapped)
+    let .Some(mapped_zero) = parse("::ffff:0.0.0.0/96") else { assert false; return }
+    assert mapped_zero.host() == "::ffff:0.0.0.0"
 
     let .Some(nat64) = parse("64:ff9b::192.0.2.33/96") else { assert false; return }
     assert nat64.network().format_cidr() == "64:ff9b::/96"
+
+    // Full 39-byte uppercase IPv6
+    let .Some(full_up) = parse("2001:0DB8:0000:0000:0000:0000:0000:0001") else { assert false; return }
+    assert full_up.host() == "2001:db8::1"
 
     // Invalid IPv6
     assert parse(":").is_none()
@@ -158,6 +171,9 @@ test "ipv6 parsing rfc5952 canonical formatting network broadcast and netmask" {
     assert parse("1:2:3:4:5:6:7::8").is_none()
     assert parse("1:2:3:4:5:6:7:8:9").is_none()
     assert parse("2001:db8:192.168.1.1::").is_none()
+    assert parse("::ffff:01.2.3.4").is_none()
+    assert parse("[::1]").is_none()
+    assert parse("fe80::1%eth0").is_none()
     assert parse("::1/129").is_none()
     assert parse("::1/064").is_none()
     assert parse("gggg::1").is_none()

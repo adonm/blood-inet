@@ -1,5 +1,7 @@
 # blood-inet (`inet`)
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-inet.svg)](https://bloodpkg.org/pkg/adonm/blood-inet/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero runtime dependencies, zero FFI) **IPv4** and **IPv6** CIDR parsing, RFC 5952 canonical formatting, containment, overlap, and subnet math library.
 
 ## Features
